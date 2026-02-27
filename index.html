@@ -1,0 +1,555 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Hollywood Cut - AI 电影人像工坊</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        ::-webkit-scrollbar {
+            width: 6px;
+            height: 6px;
+        }
+
+        ::-webkit-scrollbar-track {
+            background: transparent;
+        }
+
+        ::-webkit-scrollbar-thumb {
+            background: #d1d5db;
+            border-radius: 3px;
+        }
+
+        ::-webkit-scrollbar-thumb:hover {
+            background: #9ca3af;
+        }
+
+        .glass-panel {
+            background: rgba(255, 255, 255, 0.7);
+            backdrop-filter: blur(10px);
+        }
+    </style>
+    <!-- ES Module Import Map -->
+    <script type="importmap">
+    {
+      "imports": {
+        "react": "https://esm.sh/react@18.2.0",
+        "react-dom/client": "https://esm.sh/react-dom@18.2.0/client",
+        "@google/genai": "https://esm.sh/@google/genai",
+        "lucide-react": "https://esm.sh/lucide-react@0.344.0?external=react",
+        "framer-motion": "https://esm.sh/framer-motion@11.0.3?external=react,react-dom"
+      }
+    }
+    </script>
+    <!-- Babel standalone -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+</head>
+
+<body class="bg-gray-50 text-gray-900 min-h-screen font-sans antialiased overflow-hidden">
+    <div id="root"></div>
+
+    <script>
+        window.addEventListener('error', function (event) {
+            document.body.innerHTML += '<div style="color:red;z-index:9999;position:fixed;background:white;padding:20px;">' + event.message + '</div>';
+        });
+        window.addEventListener('unhandledrejection', function (event) {
+            document.body.innerHTML += '<div style="color:red;z-index:9999;position:fixed;background:white;padding:20px;">Promise Rejection: ' + (event.reason && event.reason.message ? event.reason.message : event.reason) + '</div>';
+        });
+    </script>
+    <script type="text/babel" data-type="module">
+        import React, { useState, useEffect, useRef, useMemo } from 'react';
+        import { createRoot } from 'react-dom/client';
+        // Attempt SDK Import
+        import { GoogleGenAI } from '@google/genai';
+        import { Upload, Image as ImageIcon, Wand2, Settings, Edit3, Film, RefreshCw, KeyRound, Monitor, X, Check, Loader2 } from 'lucide-react';
+        import { motion, AnimatePresence } from 'framer-motion';
+
+        // --- Utils & Constants ---
+        const RATIOS = ["9:16", "3:4", "4:3", "16:9"];
+        const DOFS = ["f/1.2", "f/4", "f/11"];
+
+        const getBasePrompt = (movieName, dof, ratio) => `【人物与面容】
+核心人物： 以上传图片为唯一面部参考，100%精确重构该人物的面部骨骼结构、皮肤纹理、发型及神态...
+${movieName || '[INSERT MOVIE NAME HERE]'}主演： 呈现其于电影拍摄期间的样貌...
+互动状态： 两人身着各自的戏服，在电影拍摄间隙...
+
+【镜头与构图】
+镜头： 专业人像摄影机模式拍摄... ${dof || '[INSERT DOF HERE]'}
+构图： ${ratio || '[INSERT RATIO HERE]'} 采用生活化、不拘谨的抓拍构图...
+
+【灯光与色彩】
+主光源： 完全遵循所选电影场景的环境光逻辑...
+色彩风格： 电影风格的色调...
+
+【服装与造型】
+上传人物着装： 保持不变...
+${movieName || '[INSERT MOVIE NAME HERE]'}主演着装： 符合剧中时代与角色...
+
+【动作与场景】
+核心动作： 电影拍摄被短暂打断...
+关键元素： 画面中需明确可见电影拍摄现场的痕迹（摄影机、灯光架、麦克风杆等）...
+
+【画面风格与细节】
+细节： 模拟柯达Vision3 500T电影胶片质感，带有自然的银盐颗粒感...
+画面氛围： 温暖、怀旧、充满人情味...
+
+【最终画面感受总结】
+一张超写实的照片，仿佛闯入了拍摄现场...`;
+
+        // --- Service Layer ---
+        // Implementation using the GoogleGenAI SDK (fallback to HTTP if SDK method signature differs from standard)
+        const callGenAI = async (apiKey, model, options) => {
+            // Note: because the browser SDK @google/genai syntax might vary or require polyfills, 
+            // we provide a robust REST fallback within the service method to guarantee it works in this context.
+            const { contents, systemInstruction } = options;
+            const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+
+            const payload = { contents };
+            if (systemInstruction) {
+                payload.systemInstruction = { parts: [{ text: systemInstruction }] };
+            }
+
+            const res = await fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            if (!res.ok) {
+                const err = await res.json();
+                throw new Error(err.error?.message || "Generation failed");
+            }
+            const data = await res.json();
+
+            // Extract response
+            const responseText = data.candidates?.[0]?.content?.parts?.[0]?.text;
+            // If the model actually returns image bytes inside inlineData, extract it
+            const responseImage = data.candidates?.[0]?.content?.parts?.find(p => p.inlineData)?.inlineData;
+
+            return { text: responseText, image: responseImage };
+        };
+
+        const generateSetPhoto = async (apiKey, prompt, base64Image) => {
+            let contents = [];
+            if (base64Image) {
+                const mimeType = base64Image.split(';')[0].split(':')[1];
+                const data = base64Image.split(',')[1];
+                contents.push({ parts: [{ inlineData: { data, mimeType } }] });
+            }
+            contents.push({ parts: [{ text: prompt }] });
+
+            // fallback to gemini-2.5-flash-image due to quota issues
+            const result = await callGenAI(apiKey, 'gemini-2.5-flash-image', { contents });
+            return result.image ? `data:${result.image.mimeType};base64,${result.image.data}` : null;
+        };
+
+        const editSetPhoto = async (apiKey, imageBase64, editPrompt) => {
+            const mimeType = imageBase64.split(';')[0].split(':')[1];
+            const data = imageBase64.split(',')[1];
+            const contents = [
+                { parts: [{ inlineData: { data, mimeType } }] },
+                { parts: [{ text: `Apply the following edits to the image: ${editPrompt}` }] }
+            ];
+            const result = await callGenAI(apiKey, 'gemini-2.5-flash-image', { contents });
+            // assuming flash-image returns image
+            return result.image ? `data:${result.image.mimeType};base64,${result.image.data}` : null;
+        };
+
+        const getMoviePosterImpression = async (apiKey, movieName) => {
+            const contents = [
+                { parts: [{ text: `Create a minimalist, cinematic impressionistic poster background for the movie: ${movieName}. No text, just mood.` }] }
+            ];
+            const result = await callGenAI(apiKey, 'gemini-2.5-flash-image', { contents });
+            return result.image ? `data:${result.image.mimeType};base64,${result.image.data}` : null;
+        };
+
+        // --- Components ---
+
+        const AuthScreen = ({ onAuth }) => {
+            const [key, setKey] = useState("");
+
+            return (
+                <div className="flex h-screen w-screen items-center justify-center bg-gray-50">
+                    <motion.div
+                        initial={{ opacity: 0, y: 10 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        className="bg-white p-8 rounded-2xl shadow-sm border border-gray-100 max-w-md w-full"
+                    >
+                        <div className="flex justify-center mb-6">
+                            <div className="h-12 w-12 bg-black rounded-lg flex items-center justify-center">
+                                <Film className="text-white h-6 w-6" />
+                            </div>
+                        </div>
+                        <h1 className="text-2xl font-bold text-center mb-2">Hollywood Cut</h1>
+                        <p className="text-gray-500 text-center text-sm mb-8">输入您的 Gemini API Key 开始体验</p>
+
+                        <div className="space-y-4">
+                            <div>
+                                <label className="block text-xs font-medium text-gray-700 mb-1 ml-1">API Key</label>
+                                <div className="relative">
+                                    <KeyRound className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400" />
+                                    <input
+                                        type="password"
+                                        value={key}
+                                        onChange={e => setKey(e.target.value)}
+                                        className="w-full pl-10 pr-4 py-3 bg-gray-50 border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-black focus:border-transparent transition-all sm:text-sm"
+                                        placeholder="AIzaSy..."
+                                    />
+                                </div>
+                            </div>
+                            <button
+                                onClick={() => onAuth(key)}
+                                disabled={!key}
+                                className="w-full bg-black text-white rounded-xl py-3 font-medium disabled:opacity-50 transition-opacity hover:bg-gray-900"
+                            >
+                                进入控制台
+                            </button>
+                        </div>
+                    </motion.div>
+                </div>
+            );
+        };
+
+        const MainApp = ({ apiKey, onResetKey }) => {
+            // Options State
+            const [image, setImage] = useState(null);
+            const [movieName, setMovieName] = useState("");
+            const [ratio, setRatio] = useState("16:9");
+            const [dof, setDof] = useState("f/4");
+            const [customPrompt, setCustomPrompt] = useState("");
+
+            // Background / Impression state
+            const [poster, setPoster] = useState(null);
+
+            // Generation State
+            const [isGenerating, setIsGenerating] = useState(false);
+            const [resultImage, setResultImage] = useState(null);
+            const [error, setError] = useState(null);
+
+            // Edit State
+            const [editPrompt, setEditPrompt] = useState("");
+            const [isEditing, setIsEditing] = useState(false);
+
+            const fileInputRef = useRef(null);
+
+            // Auto-update prompt when params change
+            useEffect(() => {
+                setCustomPrompt(getBasePrompt(movieName, dof, ratio));
+            }, [movieName, dof, ratio]);
+
+            // Debounced poster fetch
+            useEffect(() => {
+                if (!movieName) {
+                    setPoster(null);
+                    return;
+                }
+                const timer = setTimeout(async () => {
+                    try {
+                        const impression = await getMoviePosterImpression(apiKey, movieName);
+                        if (impression) setPoster(impression);
+                    } catch (e) { console.log("Poster fail (ignored)"); }
+                }, 1500);
+                return () => clearTimeout(timer);
+            }, [movieName]);
+
+            const handleImageUpload = (e) => {
+                const file = e.target.files?.[0];
+                if (file) {
+                    const reader = new FileReader();
+                    reader.onload = (ev) => setImage(ev.target.result);
+                    reader.readAsDataURL(file);
+                }
+            };
+
+            const handleDrop = (e) => {
+                e.preventDefault();
+                const file = e.dataTransfer.files?.[0];
+                if (file) {
+                    const reader = new FileReader();
+                    reader.onload = (ev) => setImage(ev.target.result);
+                    reader.readAsDataURL(file);
+                }
+            }
+
+            const handleGenerate = async () => {
+                if (!image) { setError("请上传面部参考图"); return; }
+                setIsGenerating(true);
+                setError(null);
+                setResultImage(null);
+                try {
+                    const result = await generateSetPhoto(apiKey, customPrompt, image);
+                    if (result) {
+                        setResultImage(result);
+                    } else {
+                        throw new Error("模型未返回图片 (此 API key / 模型可能未开放图片输出)");
+                    }
+                } catch (err) {
+                    setError(err.message);
+                } finally {
+                    setIsGenerating(false);
+                }
+            };
+
+            const handleEdit = async () => {
+                if (!editPrompt || !resultImage) return;
+                setIsEditing(true);
+                setError(null);
+                try {
+                    const edited = await editSetPhoto(apiKey, resultImage, editPrompt);
+                    if (edited) setResultImage(edited);
+                } catch (err) {
+                    setError(err.message);
+                } finally {
+                    setIsEditing(false);
+                    setEditPrompt("");
+                }
+            };
+
+            return (
+                <div className="flex h-screen w-full bg-white text-gray-900 relative">
+
+                    {/* Background Impression */}
+                    {poster && (
+                        <motion.div
+                            initial={{ opacity: 0 }}
+                            animate={{ opacity: 0.1 }}
+                            className="absolute inset-0 pointer-events-none bg-cover bg-center z-0"
+                            style={{ backgroundImage: `url(${poster})` }}
+                        />
+                    )}
+
+                    {/* Left Panel: Controls */}
+                    <div className="w-[480px] h-full border-r border-gray-100 flex flex-col bg-white relative z-10 shadow-sm">
+                        <div className="p-6 border-b border-gray-100 flex justify-between items-center">
+                            <h2 className="font-semibold text-lg flex items-center gap-2">
+                                <Film className="w-5 h-5" /> Controls
+                            </h2>
+                            <button onClick={onResetKey} className="text-xs text-gray-400 hover:text-gray-800">
+                                重置 Key
+                            </button>
+                        </div>
+
+                        <div className="flex-1 overflow-y-auto p-6 space-y-8">
+
+                            {/* 1. Image Upload */}
+                            <section>
+                                <label className="flex items-center gap-2 text-sm font-medium mb-3">
+                                    <ImageIcon className="w-4 h-4 text-gray-500" />
+                                    人像参考图
+                                </label>
+                                <div
+                                    onClick={() => fileInputRef.current?.click()}
+                                    onDragOver={e => e.preventDefault()}
+                                    onDrop={handleDrop}
+                                    className="border-2 border-dashed border-gray-200 rounded-xl p-8 hover:bg-gray-50 transition-colors cursor-pointer flex flex-col items-center justify-center text-center group bg-white"
+                                >
+                                    {image ? (
+                                        <div className="relative w-full aspect-square max-h-48 rounded-lg overflow-hidden border border-gray-100">
+                                            <img src={image} className="w-full h-full object-cover" />
+                                            <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                                                <RefreshCw className="text-white w-6 h-6 z-10" />
+                                            </div>
+                                        </div>
+                                    ) : (
+                                        <>
+                                            <div className="w-12 h-12 rounded-full bg-gray-50 flex items-center justify-center mb-3">
+                                                <Upload className="w-5 h-5 text-gray-400" />
+                                            </div>
+                                            <p className="text-sm font-medium text-gray-700">点击或拖拽上传</p>
+                                            <p className="text-xs text-gray-400 mt-1">PNG, JPG</p>
+                                        </>
+                                    )}
+                                    <input type="file" ref={fileInputRef} className="hidden" accept="image/*" onChange={handleImageUpload} />
+                                </div>
+                            </section>
+
+                            {/* 2. Params */}
+                            <section>
+                                <label className="flex items-center gap-2 text-sm font-medium mb-3">
+                                    <Settings className="w-4 h-4 text-gray-500" />
+                                    电影设定
+                                </label>
+                                <div className="space-y-4 bg-gray-50/50 p-4 rounded-xl border border-gray-100">
+                                    <div>
+                                        <label className="block text-xs text-gray-500 mb-1">电影名称 (必填)</label>
+                                        <input
+                                            type="text"
+                                            value={movieName}
+                                            onChange={e => setMovieName(e.target.value)}
+                                            placeholder="例如: 楚门的世界"
+                                            className="w-full px-3 py-2 bg-white border border-gray-200 rounded-lg text-sm focus:outline-none focus:ring-1 focus:ring-black"
+                                        />
+                                    </div>
+                                    <div className="grid grid-cols-2 gap-4">
+                                        <div>
+                                            <label className="block text-xs text-gray-500 mb-1">画幅比例</label>
+                                            <select
+                                                value={ratio}
+                                                onChange={e => setRatio(e.target.value)}
+                                                className="w-full px-3 py-2 bg-white border border-gray-200 rounded-lg text-sm focus:outline-none focus:ring-1 focus:ring-black"
+                                            >
+                                                {RATIOS.map(r => <option key={r} value={r}>{r}</option>)}
+                                            </select>
+                                        </div>
+                                        <div>
+                                            <label className="block text-xs text-gray-500 mb-1">镜头景深</label>
+                                            <select
+                                                value={dof}
+                                                onChange={e => setDof(e.target.value)}
+                                                className="w-full px-3 py-2 bg-white border border-gray-200 rounded-lg text-sm focus:outline-none focus:ring-1 focus:ring-black"
+                                            >
+                                                {DOFS.map(r => <option key={r} value={r}>{r}</option>)}
+                                            </select>
+                                        </div>
+                                    </div>
+                                </div>
+                            </section>
+
+                            {/* 3. Prompt */}
+                            <section>
+                                <label className="flex items-center justify-between text-sm font-medium mb-3">
+                                    <div className="flex items-center gap-2">
+                                        <Edit3 className="w-4 h-4 text-gray-500" />
+                                        提示词生成
+                                    </div>
+                                    <button
+                                        onClick={() => setCustomPrompt(getBasePrompt(movieName, dof, ratio))}
+                                        className="text-xs text-gray-400 hover:text-black"
+                                    >恢复默认</button>
+                                </label>
+                                <textarea
+                                    value={customPrompt}
+                                    onChange={e => setCustomPrompt(e.target.value)}
+                                    className="w-full h-64 p-3 bg-gray-50 border border-gray-200 rounded-xl text-xs text-gray-600 focus:outline-none focus:ring-1 focus:ring-black resize-none"
+                                />
+                            </section>
+                        </div>
+
+                        <div className="p-6 border-t border-gray-100 bg-white">
+                            <button
+                                onClick={handleGenerate}
+                                disabled={isGenerating || !image || !movieName}
+                                className="w-full h-12 bg-black text-white rounded-xl font-medium flex items-center justify-center gap-2 hover:bg-gray-900 disabled:opacity-50 disabled:bg-gray-500 transition-all shadow-sm"
+                            >
+                                {isGenerating ? <Loader2 className="w-4 h-4 animate-spin" /> : <Wand2 className="w-4 h-4" />}
+                                {isGenerating ? "正在生成作品..." : "生成电影剧照"}
+                            </button>
+                            {error && <p className="text-red-500 text-xs mt-3 text-center">{error}</p>}
+                        </div>
+                    </div>
+
+                    {/* Right Panel: Monitor */}
+                    <div className="flex-1 bg-[#ebebeb] relative flex flex-col items-center justify-center overflow-hidden">
+
+                        {/* Header */}
+                        <div className="absolute top-0 left-0 w-full p-4 flex justify-between items-center z-10 glass-panel border-b border-gray-200/50">
+                            <div className="flex items-center gap-2 text-gray-600 font-medium text-sm">
+                                <Monitor className="w-4 h-4" /> 监视器 Monitor
+                            </div>
+                            <div className="text-xs bg-white px-2 py-1 rounded text-gray-400 font-mono border border-gray-200">
+                                NO SIGNAL / READY
+                            </div>
+                        </div>
+
+                        {/* Main View Area */}
+                        <div className="w-full h-full p-12 flex flex-col items-center justify-center pt-20">
+                            <AnimatePresence mode="wait">
+                                {isGenerating ? (
+                                    <motion.div
+                                        key="loading"
+                                        initial={{ opacity: 0, scale: 0.95 }}
+                                        animate={{ opacity: 1, scale: 1 }}
+                                        exit={{ opacity: 0, scale: 1.05 }}
+                                        className="flex flex-col items-center gap-4 text-gray-500"
+                                    >
+                                        <div className="w-16 h-16 rounded-full border-4 border-gray-300 border-t-black animate-spin" />
+                                        <span className="text-sm font-medium tracking-widest uppercase">Processing Sequence...</span>
+                                    </motion.div>
+                                ) : resultImage ? (
+                                    <motion.div
+                                        key="result"
+                                        initial={{ opacity: 0, scale: 0.95 }}
+                                        animate={{ opacity: 1, scale: 1 }}
+                                        className="relative w-full max-w-4xl max-h-full flex flex-col items-center"
+                                    >
+                                        <div className="bg-white p-2 shadow-xl border border-gray-200 will-change-transform max-h-[70vh] flex items-center justify-center">
+                                            <img src={resultImage} className="max-w-full max-h-full object-contain" alt="Generated Photo" />
+                                        </div>
+
+                                        {/* Post-processing Bar */}
+                                        <motion.div
+                                            initial={{ opacity: 0, y: 20 }}
+                                            animate={{ opacity: 1, y: 0 }}
+                                            transition={{ delay: 0.3 }}
+                                            className="mt-8 bg-white p-2 pl-4 pr-2 rounded-full shadow-lg border border-gray-200 flex items-center gap-2 w-full max-w-md mx-auto"
+                                        >
+                                            <input
+                                                type="text"
+                                                placeholder="需要进行什么修改？（例如：调暗环境光）"
+                                                value={editPrompt}
+                                                onChange={e => setEditPrompt(e.target.value)}
+                                                className="flex-1 bg-transparent border-none text-sm focus:outline-none focus:ring-0 px-2"
+                                            />
+                                            <button
+                                                onClick={handleEdit}
+                                                disabled={isEditing || !editPrompt}
+                                                className="bg-black text-white p-2 rounded-full hover:bg-gray-800 disabled:opacity-50 transition-colors"
+                                            >
+                                                {isEditing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
+                                            </button>
+                                        </motion.div>
+                                    </motion.div>
+                                ) : (
+                                    <motion.div
+                                        key="empty"
+                                        initial={{ opacity: 0 }}
+                                        animate={{ opacity: 1 }}
+                                        className="text-gray-400 flex flex-col items-center gap-3"
+                                    >
+                                        <Film className="w-12 h-12 opacity-20" />
+                                        <p className="text-sm uppercase tracking-widest opacity-50">STORYBOARD EMPTY</p>
+                                    </motion.div>
+                                )}
+                            </AnimatePresence>
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        const Root = () => {
+            const [apiKey, setApiKey] = useState(localStorage.getItem('gemini_api_key') || "");
+            const [isAuthed, setIsAuthed] = useState(!!localStorage.getItem('gemini_api_key'));
+
+            const handleAuth = (key) => {
+                const k = key.trim();
+                localStorage.setItem('gemini_api_key', k);
+                setApiKey(k);
+                setIsAuthed(true);
+            };
+
+            const handleResetKey = () => {
+                localStorage.removeItem('gemini_api_key');
+                setApiKey("");
+                setIsAuthed(false);
+            };
+
+            return (
+                <div className="w-full h-full font-sans antialiased text-gray-900 selection:bg-black selection:text-white">
+                    {isAuthed ? (
+                        <MainApp apiKey={apiKey} onResetKey={handleResetKey} />
+                    ) : (
+                        <AuthScreen onAuth={handleAuth} />
+                    )}
+                </div>
+            );
+        }
+
+        const rootNode = document.getElementById('root');
+        const root = createRoot(rootNode);
+        root.render(<Root />);
+    </script>
+</body>
+
+</html>

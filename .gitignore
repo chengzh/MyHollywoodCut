@@ -1,0 +1,15 @@
+# Sensitive information
+.env
+*.local
+.vscode/
+
+# Build artifacts
+dist/
+build/
+
+# Dependencies
+node_modules/
+
+# OS files
+.DS_Store
+Thumbs.db
